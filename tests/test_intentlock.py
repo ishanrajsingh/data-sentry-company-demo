@@ -16,7 +16,7 @@ from app.main import QueryRequest, app, ask_endpoint, audit_logger, process_requ
 from app.model_adapter import ModelResult
 from app.rag import Document, KnowledgeBase, User, frame_untrusted_documents, seed_demo_documents
 from app.audit import AuditLogger
-from app.security import SlidingWindowLimiter
+from app.security import SlidingWindowLimiter, _configured_principal
 from app.sessions import SessionManager
 from scripts.setup_local import rotate_local_credentials
 
@@ -489,6 +489,43 @@ def test_http_api_uses_server_role_and_requires_authentication(monkeypatch, tmp_
         rows = connection.execute("SELECT api_key_hash FROM users").fetchall()
     assert all("support-key" not in row[0] and "hr-key" not in row[0] for row in rows)
     assert any(bcrypt.checkpw(b"hr-key", row[0].encode("ascii")) for row in rows)
+
+
+def test_api_key_lookup_stops_at_the_first_match(monkeypatch, tmp_path):
+    # bcrypt verification is deliberately slow, so scanning past the matching
+    # row charged every authenticated request for the whole user table.
+    database_path = tmp_path / "users.db"
+    monkeypatch.setenv("INTENTLOCK_USERS_DB", str(database_path))
+    registry = {
+        f"key-{index}": {"name": f"user{index}", "role": "employee"}
+        for index in range(6)
+    }
+    monkeypatch.setenv("INTENTLOCK_API_KEYS", json.dumps(registry))
+    _configured_principal("key-0")
+
+    with sqlite3.connect(database_path) as connection:
+        first_user = connection.execute(
+            "SELECT user_id FROM users WHERE is_active = 1"
+        ).fetchone()[0]
+    first_key = f"key-{first_user.removeprefix('user')}"
+
+    verified = []
+    real_checkpw = bcrypt.checkpw
+
+    def counting_checkpw(secret, hashed):
+        verified.append(hashed)
+        return real_checkpw(secret, hashed)
+
+    monkeypatch.setattr(bcrypt, "checkpw", counting_checkpw)
+
+    principal = _configured_principal(first_key)
+    assert principal is not None and principal.name == first_user
+    assert len(verified) == 1
+
+    # A key that is not in the table still has to rule out every row.
+    verified.clear()
+    assert _configured_principal("absent-key") is None
+    assert len(verified) == len(registry)
 
 
 def test_openai_compatible_route_and_prompt_size_guard(monkeypatch, tmp_path):

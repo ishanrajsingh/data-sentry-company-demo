@@ -150,15 +150,18 @@ def _configured_principal(credentials: str) -> APIPrincipal | None:
     except OSError:
         pass
 
-    matched = None
+    # Every candidate row costs a full bcrypt verification, so stop at the
+    # first hit instead of walking the rest of the table. Returning early
+    # leaks nothing extra, since the 401 already tells the caller whether the
+    # key was good.
     for user_id, key_hash, role, clearance, department in rows:
         try:
             key_matches = bcrypt.checkpw(credentials.encode("utf-8"), key_hash.encode("ascii"))
         except (ValueError, TypeError):
-            key_matches = False
+            continue
         if key_matches:
-            matched = APIPrincipal(name=user_id, role=role, department=department, clearance=clearance)
-    return matched
+            return APIPrincipal(name=user_id, role=role, department=department, clearance=clearance)
+    return None
 
 
 def authorize_api_request(
